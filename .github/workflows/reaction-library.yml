@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copied into the K0kai/Vencord fork as .github/workflows/reaction-library.yml by
+# publish-vencord-channel.ps1. Edit it here, not in the fork.
+#
+# Builds Vencord (pinned revision + ReactionLibrary) with the HTTP updater enabled
+# and publishes it as the fork's latest release. Installed builds read
+# https://api.github.com/repos/<VENCORD_REMOTE>/releases/latest, take the last
+# word of the release *name* as the commit hash, and download every asset whose
+# name starts with patcher.js, preload.js, renderer.js or renderer.css.
+name: ReactionLibrary build
+on:
+    push:
+        branches:
+            - reaction-library
+    workflow_dispatch:
+concurrency:
+    group: reaction-library-release
+    cancel-in-progress: false
+env:
+    FORCE_COLOR: true
+permissions:
+    contents: write
+
+jobs:
+    Build:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+            - name: Use Node.js
+              uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+              with:
+                  node-version: 24
+                  cache: "pnpm"
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Set build identity
+              run: |
+                  echo "SHORT=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+                  echo "VENCORD_HASH=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+                  echo "VENCORD_REMOTE=$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+
+            - name: Build (standalone, updater enabled)
+              run: pnpm build --standalone
+
+            - name: Type check
+              run: node node_modules/typescript/bin/tsc --noEmit --pretty false
+
+            - name: Verify build
+              run: |
+                  set -euo pipefail
+                  for file in patcher.js preload.js renderer.js renderer.css renderer.js.map; do
+                      test -s "dist/$file" || { echo "Incomplete build: $file"; exit 1; }
+                  done
+                  head -n 1 dist/patcher.js | grep -qx "// Vencord $SHORT" || { echo "patcher.js banner does not match $SHORT"; exit 1; }
+                  grep -qx "// Standalone: true" dist/patcher.js || { echo "Build is not standalone; the HTTP updater would not load"; exit 1; }
+                  grep -qx "// Updater Disabled: false" dist/patcher.js || { echo "Updater is disabled in this build"; exit 1; }
+                  grep -q ReactionLibrary dist/renderer.js || { echo "ReactionLibrary missing from renderer.js"; exit 1; }
+                  node -e 'const m=JSON.parse(require("fs").readFileSync("dist/renderer.js.map","utf8")); if(!m.sources.some(s=>/(^|\/)src\/userplugins\/reactionLibrary\/index\.tsx$/.test(s))){console.error("ReactionLibrary not registered in build");process.exit(1)}'
+
+            - name: Publish release
+              run: |
+                  set -euo pipefail
+                  assets=()
+                  for name in patcher.js preload.js renderer.js renderer.css; do
+                      assets+=("dist/$name")
+                      if [ -f "dist/$name.map" ]; then assets+=("dist/$name.map"); fi
+                  done
+                  subject=$(git log -1 --format=%s)
+                  gh release create "rl-$SHORT" "${assets[@]}" \
+                      --target "$GITHUB_SHA" \
+                      --title "ReactionLibrary $SHORT" \
+                      --notes "$subject
+
+                  Install once: fully quit Discord, then put these files into %APPDATA%\\Vencord\\dist (replace the existing ones).
+                  After that, update from Discord: Settings > Vencord > Updater." \
+                      --latest
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
